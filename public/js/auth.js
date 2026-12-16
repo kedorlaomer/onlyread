@@ -80,7 +80,7 @@ function renderReadLaterLists() {
 
 let blobStore = null;
 let feedWorker = null;
-let hideRead = false;
+let hideRead = true;
 let filteredFeedTitle = null;
 // Session-only view state (not persisted or synced): items the user expanded to
 // full text, and read items pinned visible so they don't vanish under Hide Read
