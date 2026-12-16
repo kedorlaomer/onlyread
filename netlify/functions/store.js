@@ -3,6 +3,18 @@ const { getStore } = require('@netlify/blobs');
 const READLATER_PREFIX = 'readlater:';
 const READLATER_MAX_ITEMS = 1000;
 
+// Full descriptions live in their own store, one blob per item, keyed
+// "<contentPrefix><userId>:<itemId>". Keeping them out of the user-data blob is what
+// keeps every read-state write cheap and under the function's payload ceiling. Each
+// blob carries the upload time as metadata, which is what the expiry sweep keys off.
+const CONTENT_PREFIX = 'content:';
+const CONTENT_SWEEP_SUFFIX = ':__sweep__';
+const CONTENT_TTL_DAYS = 90;
+const CONTENT_SWEEP_INTERVAL_MS = 6 * 60 * 60 * 1000; // at most one scan per user per 6h
+const CONTENT_MAX_ITEMS_PER_WRITE = 200;
+const CONTENT_MAX_BYTES_PER_WRITE = 4 * 1024 * 1024;
+const CONTENT_MAX_DESCRIPTION_CHARS = 512 * 1024;
+
 // Project items to the minimal sync schema. Descriptions, enclosures, and other
 // content fields are cached client-side; the blob doesn't need them. Exception:
 // read-later items are manually saved, so their description is not re-fetchable
@@ -54,6 +66,7 @@ const trimReadLaterFeeds = (feeds) => {
 
 let store = null;
 let shareIndex = null;
+let contentStore = null;
 try {
     store = getStore({
         name: 'user-data',
@@ -66,9 +79,155 @@ try {
         siteID: process.env.SITE_ID,
         token: process.env.BLOB_TOKEN
     });
+    // Full item descriptions, one blob per item (see CONTENT_PREFIX above).
+    contentStore = getStore({
+        name: 'item-content',
+        siteID: process.env.SITE_ID,
+        token: process.env.BLOB_TOKEN
+    });
 } catch (err) {
     store = null;
     shareIndex = null;
+    contentStore = null;
+}
+
+const CONTENT_HEADERS = {
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Headers': 'Content-Type',
+    'Content-Type': 'application/json'
+};
+
+const sendJson = (code, data) => ({ statusCode: code, headers: CONTENT_HEADERS, body: JSON.stringify(data) });
+
+const contentKey = (userId, itemId) => `${CONTENT_PREFIX}${userId}:${itemId}`;
+const contentSweepKey = (userId) => `${CONTENT_PREFIX}${userId}${CONTENT_SWEEP_SUFFIX}`;
+
+// Stores descriptions, one blob each, stopping once the request's byte budget is used
+// up. Returns how much was stored so the client can retry the remainder later.
+async function writeContentBlobs(userId, items) {
+    let stored = 0;
+    let bytes = 0;
+    for (const item of items) {
+        const id = typeof item.id === 'string' ? item.id : null;
+        const description = typeof item.description === 'string' ? item.description : null;
+        if (!id || !description || !description.trim()) continue;
+        if (description.length > CONTENT_MAX_DESCRIPTION_CHARS) continue;
+        if (bytes + description.length > CONTENT_MAX_BYTES_PER_WRITE) break;
+
+        await contentStore.set(contentKey(userId, id), description, {
+            metadata: { at: new Date().toISOString() }
+        });
+        bytes += description.length;
+        stored++;
+    }
+    return { stored, bytes };
+}
+
+// Looks up descriptions by item id, stopping at the response's byte budget.
+async function readContentBlobs(userId, ids) {
+    const found = [];
+    let bytes = 0;
+    for (const id of ids) {
+        let result = null;
+        try {
+            result = await contentStore.getWithMetadata(contentKey(userId, id));
+        } catch (e) {
+            continue; // Treat an unreadable blob as "no content stored for this item".
+        }
+        if (!result || typeof result.data !== 'string' || !result.data) continue;
+
+        found.push({ id, description: result.data });
+        bytes += result.data.length;
+        if (bytes >= CONTENT_MAX_BYTES_PER_WRITE) break;
+    }
+    return found;
+}
+
+// Deletes stored descriptions older than CONTENT_TTL_DAYS. Blobs carry no TTL of
+// their own, so the expiry is enforced here: one blob per item is cheap to list, and
+// a per-user marker keeps ordinary syncs from paying for a scan every time.
+async function sweepExpiredContent(userId) {
+    const markerKey = contentSweepKey(userId);
+    const now = Date.now();
+    try {
+        const marker = await contentStore.getJSON(markerKey);
+        const lastSweep = marker?.at ? Date.parse(marker.at) : NaN;
+        if (Number.isFinite(lastSweep) && now - lastSweep < CONTENT_SWEEP_INTERVAL_MS) return 0;
+    } catch (e) {
+        // No marker yet (or unreadable): sweep now.
+    }
+
+    const cutoffMs = now - CONTENT_TTL_DAYS * 24 * 60 * 60 * 1000;
+    let removed = 0;
+    try {
+        const { blobs } = await contentStore.list({ prefix: `${CONTENT_PREFIX}${userId}:` });
+        for (const { key } of blobs) {
+            if (key.endsWith(CONTENT_SWEEP_SUFFIX)) continue;
+
+            let at = null;
+            try {
+                at = (await contentStore.getMetadata(key))?.metadata?.at;
+            } catch (e) {
+                // Undated blob: keep it rather than delete on a guess.
+            }
+            if (!at) continue;
+
+            const storedAt = Date.parse(at);
+            if (!Number.isFinite(storedAt) || storedAt >= cutoffMs) continue;
+
+            await contentStore.delete(key);
+            removed++;
+        }
+    } catch (e) {
+        // A failed scan is not an error for the caller; the next write retries it.
+    }
+
+    try {
+        await contentStore.setJSON(markerKey, { at: new Date(now).toISOString() });
+    } catch (e) {
+        // Marker write failure only means the next request scans again.
+    }
+    return removed;
+}
+
+async function handleContentPut(userId, body) {
+    if (!contentStore) return sendJson(500, { error: 'Blobs not configured' });
+
+    let data;
+    try {
+        data = JSON.parse(body || '{}');
+    } catch (e) {
+        return sendJson(400, { error: 'Invalid JSON' });
+    }
+
+    const items = Array.isArray(data.items) ? data.items : [];
+    const batch = items.slice(0, CONTENT_MAX_ITEMS_PER_WRITE);
+    const { stored, bytes } = batch.length > 0
+        ? await writeContentBlobs(userId, batch)
+        : { stored: 0, bytes: 0 };
+    // An empty batch is a sweep request (the client uses it to trigger expiry).
+    const removed = await sweepExpiredContent(userId);
+
+    return sendJson(200, { stored, bytes, removed, truncated: items.length > batch.length });
+}
+
+async function handleContentGet(userId, body) {
+    if (!contentStore) return sendJson(500, { error: 'Blobs not configured' });
+
+    let data;
+    try {
+        data = JSON.parse(body || '{}');
+    } catch (e) {
+        return sendJson(400, { error: 'Invalid JSON' });
+    }
+
+    const ids = Array.isArray(data.ids)
+        ? [...new Set(data.ids.filter(id => typeof id === 'string' && id.length > 0))]
+        : [];
+    if (ids.length === 0) return sendJson(200, { items: [] });
+
+    const items = await readContentBlobs(userId, ids);
+    return sendJson(200, { items, requested: ids.length });
 }
 
 exports.handler = async (event, context) => {
@@ -95,6 +254,16 @@ exports.handler = async (event, context) => {
     if (!store) return send(500, { error: 'Blobs not configured' });
 
     try {
+        // Item-content routes are dispatched before the feeds handlers: they talk to a
+        // different store and never touch the user-data blob.
+        const contentRoute = event.queryStringParameters?.content;
+        if (contentRoute === 'put' && (event.httpMethod === 'PUT' || event.httpMethod === 'POST')) {
+            return await handleContentPut(userId, event.body);
+        }
+        if (contentRoute === 'get' && event.httpMethod === 'POST') {
+            return await handleContentGet(userId, event.body);
+        }
+
         if (event.httpMethod === 'GET') {
             try {
                 const raw = await store.get(userId);

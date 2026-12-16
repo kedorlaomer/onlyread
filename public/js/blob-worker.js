@@ -66,6 +66,60 @@ async function syncFromBlob() {
 
 const BATCH_SIZE_BYTES = 1024 * 1024;
 
+// Item content: full descriptions live in per-item blobs on the server so a fresh
+// device can show article text for items that have already rolled off the feed.
+const CONTENT_BATCH_ITEMS = 50;
+
+async function uploadItemContent(items) {
+    if (!userId || !blobAvailable || !Array.isArray(items) || items.length === 0) return;
+
+    for (let i = 0; i < items.length; i += CONTENT_BATCH_ITEMS) {
+        const batch = items.slice(i, i + CONTENT_BATCH_ITEMS);
+        try {
+            const response = await fetch(`/.netlify/functions/store/${userId}?content=put`, {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ items: batch })
+            });
+            if (!response.ok) {
+                console.log('[blob-worker] content upload failed:', response.status);
+                return;
+            }
+        } catch (e) {
+            console.log('[blob-worker] content upload error:', e.message);
+            return;
+        }
+    }
+}
+
+// Returns the stored descriptions found for the given item ids.
+async function fetchItemContent(ids) {
+    const found = [];
+    if (!userId || !blobAvailable || !Array.isArray(ids) || ids.length === 0) return found;
+
+    for (let i = 0; i < ids.length; i += CONTENT_BATCH_ITEMS) {
+        const batch = ids.slice(i, i + CONTENT_BATCH_ITEMS);
+        try {
+            const response = await fetch(`/.netlify/functions/store/${userId}?content=get`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ ids: batch })
+            });
+            if (!response.ok) continue;
+
+            const data = await response.json();
+            for (const item of (data.items || [])) {
+                if (item && typeof item.id === 'string' && typeof item.description === 'string') {
+                    found.push(item);
+                }
+            }
+        } catch (e) {
+            console.log('[blob-worker] content fetch error:', e.message);
+        }
+    }
+    return found;
+}
+
 // Sends a batch of feeds, retrying once on 409 with the server's updatedAt.
 // Returns true on success, false if conflict could not be resolved (caller must abort).
 async function sendBatch(feeds) {
@@ -245,6 +299,28 @@ self.onmessage = async function(e) {
                     const result = await response.json();
                     if (result.updatedAt) lastSync = result.updatedAt;
                 }
+            } catch (e) {
+            }
+            break;
+
+        case 'uploadContent':
+            await uploadItemContent(payload.items);
+            break;
+
+        case 'fetchContent':
+            self.postMessage({ type: 'content', payload: { items: await fetchItemContent(payload.ids) } });
+            break;
+
+        case 'sweepContent':
+            // Empty-items content PUT: the server sweeps stored descriptions past its
+            // retention window (throttled server-side), so this costs one request.
+            if (!userId || !blobAvailable) return;
+            try {
+                await fetch(`/.netlify/functions/store/${userId}?content=put`, {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ items: [] })
+                });
             } catch (e) {
             }
             break;

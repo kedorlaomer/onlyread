@@ -132,6 +132,9 @@ export function createBlobStore() {
     let serverKnownItems = new Map(); // feedUrl -> Set<guid||link> confirmed on server
     let pendingUploadItems = null;    // Map<feedUrl, Set<id>> for items currently being uploaded
     let compactedThisSession = false; // one-time blob compaction trigger per session
+    let sweptThisSession = false; // one-time expiry-sweep trigger per session
+    let contentFetchInFlight = false; // guards against overlapping content backfills
+    let lastContentFillAt = 0;
 
     // Strip content-heavy fields (description, enclosure, addedDate) before upload.
     // The server only needs identity + read-state + minimal display fields; content
@@ -146,6 +149,119 @@ export function createBlobStore() {
         if (item.unread != null) out.unread = item.unread;
         if (keepDescription && item.description != null) out.description = item.description;
         return out;
+    }
+
+    // Full descriptions are mirrored to per-item blobs on the server (see
+    // projectItemForUpload above for why they stay out of the user-data blob). The
+    // server copy is the cross-device fallback: an item that has rolled off its feed
+    // still shows its text on a device that never had it locally.
+    const CONTENT_BATCH_ITEMS = 50;
+    const CONTENT_FILL_INTERVAL_MS = 5 * 60 * 1000;
+    const contentPending = new Map(); // itemId -> description, queued but not sent
+    const contentSent = new Set(); // itemId, already uploaded this session
+    let contentFlushTimer = null;
+
+    function queueItemContent(feeds) {
+        for (const feed of (feeds || [])) {
+            for (const item of (feed.items || [])) {
+                const id = item.guid || item.link;
+                if (!id || typeof item.description !== 'string' || !item.description.trim()) continue;
+                if (contentSent.has(id) || contentPending.has(id)) continue;
+                contentPending.set(id, item.description);
+            }
+        }
+        if (contentFlushTimer) return;
+        contentFlushTimer = setTimeout(() => {
+            contentFlushTimer = null;
+            flushItemContent();
+        }, 1000);
+    }
+
+    function flushItemContent() {
+        if (!worker || contentPending.size === 0) return;
+
+        const batch = [...contentPending.entries()].slice(0, CONTENT_BATCH_ITEMS);
+        for (const [id] of batch) {
+            contentPending.delete(id);
+            contentSent.add(id);
+        }
+        worker.postMessage({
+            type: 'uploadContent',
+            payload: { items: batch.map(([id, description]) => ({ id, description })) }
+        });
+
+        // Whatever didn't fit goes out with the next flush (or the next session).
+        if (contentPending.size > 0 && !contentFlushTimer) {
+            contentFlushTimer = setTimeout(() => {
+                contentFlushTimer = null;
+                flushItemContent();
+            }, 2000);
+        }
+    }
+
+    // Items the local cache has no text for: these are the ones worth asking the
+    // server for.
+    function collectItemsNeedingContent(feeds) {
+        const ids = [];
+        for (const feed of (feeds || [])) {
+            for (const item of (feed.items || [])) {
+                const id = item.guid || item.link;
+                if (!id) continue;
+                if (typeof item.description === 'string' && item.description.trim()) continue;
+                if (ids.includes(id)) continue;
+                ids.push(id);
+            }
+        }
+        return ids;
+    }
+
+    // Fills in descriptions the server has but this device doesn't, then re-renders.
+    // Throttled so a sync loop can't turn into a request per merge.
+    async function fillContentFromServer() {
+        if (!worker || !initialSyncComplete || contentFetchInFlight) return;
+        const now = Date.now();
+        if (now - lastContentFillAt < CONTENT_FILL_INTERVAL_MS) return;
+
+        const feeds = memoryCache[getStorageKey(currentUserId, 'feeds')];
+        const ids = collectItemsNeedingContent(Array.isArray(feeds) ? feeds : []);
+        if (ids.length === 0) return;
+
+        contentFetchInFlight = true;
+        lastContentFillAt = now;
+        try {
+            worker.postMessage({ type: 'fetchContent', payload: { ids } });
+        } catch (e) {
+            contentFetchInFlight = false;
+        }
+    }
+
+    // Applies descriptions handed back by the worker, writing through to IndexedDB.
+    async function applyFetchedContent(items) {
+        if (!Array.isArray(items) || items.length === 0) return;
+        if (!currentUserId) return;
+
+        const storageKey = getStorageKey(currentUserId, 'feeds');
+        const feeds = memoryCache[storageKey];
+        if (!Array.isArray(feeds)) return;
+
+        const byId = new Map(items.map(item => [item.id, item.description]));
+        let changed = false;
+        for (const feed of feeds) {
+            for (const item of (feed.items || [])) {
+                const id = item.guid || item.link;
+                if (!id) continue;
+                const description = byId.get(id);
+                if (!description) continue;
+                if (typeof item.description === 'string' && item.description.trim()) continue;
+                item.description = description;
+                changed = true;
+            }
+        }
+        if (!changed) return;
+
+        memoryCache[storageKey] = feeds;
+        await dbSet(storageKey, feeds);
+        window.dispatchEvent(new CustomEvent('onlyread:dataUpdated'));
     }
 
     // Returns { feeds, uploading } with only items the server doesn't have yet,
@@ -336,6 +452,14 @@ export function createBlobStore() {
                                 compactedThisSession = true;
                                 worker.postMessage({ type: 'compact' });
                             }
+                            // Items that arrived from the server without text (they rolled
+                            // off their feed before this device ever saw them) get theirs
+                            // back from the per-item content blobs.
+                            fillContentFromServer();
+                            if (!sweptThisSession && worker) {
+                                sweptThisSession = true;
+                                worker.postMessage({ type: 'sweepContent' });
+                            }
                         })();
                         break;
 
@@ -376,6 +500,11 @@ export function createBlobStore() {
                         window.dispatchEvent(new CustomEvent('onlyread:syncStatus', { detail: payload }));
                         break;
 
+                    case 'content':
+                        contentFetchInFlight = false;
+                        (async () => { await applyFetchedContent(payload?.items); })();
+                        break;
+
                     case 'compacted':
                         if (e.data.updatedAt) lastSync = e.data.updatedAt;
                         break;
@@ -407,6 +536,10 @@ export function createBlobStore() {
             if (!currentUserId) throw new Error('Store not initialized');
             const storageKey = getStorageKey(currentUserId, key);
             memoryCache[storageKey] = value;
+
+            // Every path that adds items (feed refetch, read-later save, import) lands
+            // here, so it's the one place that can mirror descriptions server-side.
+            if (key === 'feeds' && Array.isArray(value)) queueItemContent(value);
 
             if (!initialSyncComplete || resolvingConflict) return;
 
